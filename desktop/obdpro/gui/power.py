@@ -51,7 +51,8 @@ def analyse(samples: list[tuple[float, float, float, float]], mass: float, min_t
         slope_kmh_s = sum((p[0] - mt) * (p[2] - mv) for p in win) / den
         v = mv / 3.6
         a = slope_kmh_s / 3.6
-        if a <= 0 or rpm < 500:
+        # No road car exceeds ~0.6 g; a higher value is a coarse-speed glitch, not real acceleration.
+        if a <= 0 or a > 6.0 or rpm < 500:
             continue
         p_accel = mass * v * a                          # power into accelerating the mass
         p_drag = 0.5 * RHO * cda * v ** 3               # aerodynamic drag

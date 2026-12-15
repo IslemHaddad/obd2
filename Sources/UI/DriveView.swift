@@ -54,8 +54,8 @@ struct PowerView: View {
                 .padding(16)
             }
             .navigationTitle("Power")
-            .onChange(of: live.hp ?? -1) { _, v in if v > peakHP, live.valid { peakHP = v } }
-            .onChange(of: live.nm ?? -1) { _, v in if v > peakNm, live.valid { peakNm = v } }
+            .onChange(of: live.hp ?? -1) { _, v in if v > peakHP, live.validHP { peakHP = v } }
+            .onChange(of: live.nm ?? -1) { _, v in if v > peakNm, live.validNm { peakNm = v } }
             .alert("Car weight incl. driver (kg)", isPresented: $editingWeight) {
                 TextField("kg", value: $weight, format: .number.grouping(.never)).keyboardType(.numberPad)
                 Button("OK") {}
@@ -72,7 +72,16 @@ struct PowerView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    struct Live { var hp: Double?; var nm: Double?; var method: String; var note: String; var fromECU: Bool; var valid: Bool }
+    struct Live { var hp: Double?; var nm: Double?; var method: String; var note: String; var fromECU: Bool
+                  var validHP: Bool; var validNm: Bool }
+
+    // Torque = P/ω amplifies any power error by 1/ω, so the estimate is only trustworthy once the engine
+    // is in its real pulling range. Below this, capture power peaks but not torque peaks. Diesels make
+    // peak torque low in the rev range (~1750–2500), petrols much higher (~3500–4000), so set the floor
+    // from the fuel type to avoid clipping a diesel's real peak.
+    private var torqueMinRPM: Double { s.fuel == "diesel" ? 1400 : 2000 }
+    // No road car exceeds ~0.6 g of longitudinal acceleration; anything above is a coarse-speed glitch.
+    private let maxAccel = 6.0   // m/s²
 
     private func compute() -> Live {
         let rpm = s.values[0x0C] ?? 0
@@ -81,26 +90,25 @@ struct PowerView: View {
             let nm = max(0, pct) / 100 * ref
             let kw = nm * rpm * 2 * .pi / 60 / 1000
             return Live(hp: kw * psPerKW, nm: nm, method: "Engine-reported torque",
-                        note: "Read from the engine computer (actual torque × reference torque).", fromECU: true, valid: rpm > 500)
+                        note: "Read from the engine computer (actual torque × reference torque).", fromECU: true,
+                        validHP: rpm > 500, validNm: rpm > 500)
         }
         // 2) Acceleration method
+        let invalid = Live(hp: 0, nm: 0, method: "Estimated from acceleration", note: note, fromECU: false,
+                           validHP: false, validNm: false)
         guard weight > 0 else {
             return Live(hp: nil, nm: nil, method: "Estimated from acceleration",
                         note: "This car doesn't report engine torque. Set the car weight to calculate power from acceleration.",
-                        fromECU: false, valid: false)
+                        fromECU: false, validHP: false, validNm: false)
         }
         let pts = s.speedTrace.suffix(12)                 // ~1 s window
-        guard pts.count >= 5, let first = pts.first, let last = pts.last, last.t - first.t > 0.4 else {
-            return Live(hp: 0, nm: 0, method: "Estimated from acceleration", note: note, fromECU: false, valid: false)
-        }
+        guard pts.count >= 5, let first = pts.first, let last = pts.last, last.t - first.t > 0.4 else { return invalid }
         let mt = pts.map(\.t).reduce(0, +) / Double(pts.count)
         let mv = pts.map(\.v).reduce(0, +) / Double(pts.count)
         let den = pts.map { ($0.t - mt) * ($0.t - mt) }.reduce(0, +)
         let slope = den > 0 ? pts.map { ($0.t - mt) * ($0.v - mv) }.reduce(0, +) / den : 0   // km/h per s
         let v = mv / 3.6, a = slope / 3.6
-        guard a > 0, v > 3, rpm > 800 else {
-            return Live(hp: 0, nm: 0, method: "Estimated from acceleration", note: note, fromECU: false, valid: false)
-        }
+        guard a > 0, a <= maxAccel, v > 3, rpm > 800 else { return invalid }
         // Estimate crank power: accel power + aero drag + rolling resistance, / drivetrain efficiency.
         // CdA auto-picked from the car's body type (hatch/suv/sedan…).
         let cda = s.vehicle?.model.body.cda ?? 0.65
@@ -110,8 +118,9 @@ struct PowerView: View {
         let pRoll = crr * Double(weight) * g * v
         let kw = (pAccel + pDrag + pRoll) / (1 - drivetrain) / 1000
         let nm = kw * 1000 / (2 * .pi * rpm / 60)
+        let wot = (s.values[0x11] ?? 0) > 60
         return Live(hp: kw * psPerKW, nm: nm, method: "Estimated from acceleration", note: note, fromECU: false,
-                    valid: (s.values[0x11] ?? 0) > 60)
+                    validHP: wot, validNm: wot && rpm >= torqueMinRPM)
     }
 
     private var note: String {
